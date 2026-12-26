@@ -1,0 +1,164 @@
+name: Selenium Java CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    # Nightly regression run at 02:00 UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: 'Browser to run tests on'
+        required: false
+        default: 'chrome'
+        type: choice
+        options:
+          - all
+          - chrome
+          - firefox
+          - edge
+      suite:
+        description: 'TestNG group filter'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - smoke
+          - regression
+          - auth
+          - tabs
+          - screenshots
+          - alerts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compile:
+    name: Build Check & Matrix Setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      browsers: ${{ steps.set-matrix.outputs.browsers }}
+      groups: ${{ steps.set-matrix.outputs.groups }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+
+      - name: Compile project and tests
+        run: mvn -B test-compile
+
+      - name: Resolve browser matrix and test group
+        id: set-matrix
+        shell: bash
+        env:
+          INPUT_BROWSER: ${{ inputs.browser || 'chrome' }}
+          INPUT_SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "$INPUT_BROWSER" = "all" ]; then
+            echo 'browsers=["chrome","firefox","edge"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "browsers=[\"$INPUT_BROWSER\"]" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$INPUT_SUITE" = "all" ] || [ -z "$INPUT_SUITE" ]; then
+            echo "groups=" >> "$GITHUB_OUTPUT"
+          else
+            echo "groups=$INPUT_SUITE" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Selenium E2E (${{ matrix.browser }})
+    needs: compile
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ fromJSON(needs.compile.outputs.browsers) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+
+      - name: Create CI .env from example
+        run: cp .env.example .env
+
+      - name: Run Selenium TestNG suite (${{ matrix.browser }})
+        env:
+          BASE_URL: ${{ vars.BASE_URL || 'https://the-internet.herokuapp.com' }}
+          TEST_USERNAME: ${{ secrets.TEST_USERNAME || 'tomsmith' }}
+          TEST_PASSWORD: ${{ secrets.TEST_PASSWORD || 'SuperSecretPassword!' }}
+          HEADLESS: 'true'
+          BROWSER: ${{ matrix.browser }}
+          TARGET_GROUPS: ${{ needs.compile.outputs.groups }}
+        run: |
+          if [ -n "$TARGET_GROUPS" ]; then
+            mvn -B test -Dbrowser="$BROWSER" -Dheadless=true -Dgroups="$TARGET_GROUPS"
+          else
+            mvn -B test -Dbrowser="$BROWSER" -Dheadless=true
+          fi
+
+      - name: Publish TestNG summary
+        if: always()
+        shell: bash
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          XML="target/surefire-reports/testng-results.xml"
+          if [ ! -f "$XML" ]; then
+            echo "### Selenium (${BROWSER}): no testng-results.xml found" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - "$XML" "$BROWSER" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          xml_path, browser = sys.argv[1], sys.argv[2]
+          root = ET.parse(xml_path).getroot()
+          total = root.attrib.get("total", "0")
+          passed = root.attrib.get("passed", "0")
+          failed = root.attrib.get("failed", "0")
+          skipped = root.attrib.get("skipped", "0")
+          duration_ms = int(root.attrib.get("duration-ms", "0"))
+          print(f"### Selenium Java E2E Summary ({browser})\n")
+          print("| Metric | Count |")
+          print("| :--- | ---: |")
+          print(f"| Total | {total} |")
+          print(f"| Passed | {passed} |")
+          print(f"| Failed | {failed} |")
+          print(f"| Skipped | {skipped} |")
+          print(f"| Duration | {duration_ms / 1000:.1f}s |")
+          EOF
+
+      - name: Upload ExtentReports, Surefire logs, and Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-report-${{ matrix.browser }}
+          path: |
+            target/extent-report/
+            target/screenshots/
+            target/surefire-reports/
+          retention-days: 14

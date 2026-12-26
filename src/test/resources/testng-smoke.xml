@@ -1,0 +1,21 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<suite name="TheInternet Smoke Suite" parallel="classes" thread-count="2" verbose="1">
+    <listeners>
+        <listener class-name="com.selenium.listeners.TestListener"/>
+    </listeners>
+
+    <test name="Smoke Tests">
+        <groups>
+            <run>
+                <include name="smoke"/>
+            </run>
+        </groups>
+        <classes>
+            <class name="com.selenium.tests.LoginLogoutTest"/>
+            <class name="com.selenium.tests.MultipleTabsTest"/>
+            <class name="com.selenium.tests.ScreenshotTest"/>
+            <class name="com.selenium.tests.JavaScriptAlertsTest"/>
+        </classes>
+    </test>
+</suite>
+
